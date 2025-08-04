@@ -38,15 +38,11 @@ def scrape_zendesk_partners():
         except:
             pass
         
-        # Look for partner cards
+        # Look for partner cards - use the exact selector found in testing
         partner_selectors = [
-            "//div[contains(@class, 'partner-card')]",
-            "//div[contains(@class, 'marketplace-card')]",
-            "//div[contains(@class, 'listing')]",
-            "//article[contains(@class, 'partner')]",
-            "//div[contains(@data-testid, 'partner')]",
-            "//div[contains(@class, 'grid-item')]",
-            "//li[contains(@class, 'partner')]"
+            "//a[@variant='partner']",  # Primary selector - found 24 elements
+            "//div[contains(@class, 'MarketplaceTilestyle__Tile')]",
+            "//div[contains(@class, 'marketplace-card')]"
         ]
         
         partner_elements = []
@@ -78,64 +74,82 @@ def scrape_zendesk_partners():
                 except Exception:
                     continue
         
-        # Load more partners if pagination exists
+        # Handle pagination - Zendesk uses numbered pagination
+        all_partners = []
+        current_page = 1
+        max_pages = 5  # Expected to have ~50 partners across 3 pages (24+24+2)
+        
         try:
-            load_more_attempts = 0
-            while load_more_attempts < 5:  # Try to load more up to 5 times
-                load_more_selectors = [
-                    "//button[contains(text(), 'Load more')]",
-                    "//button[contains(text(), 'Show more')]",
-                    "//a[contains(text(), 'More')]",
-                    "//button[contains(@class, 'load-more')]"
-                ]
+            while current_page <= max_pages:
+                logger.info(f"Processing page {current_page}")
                 
-                load_more_clicked = False
-                for selector in load_more_selectors:
+                # Scroll to make sure all elements are loaded
+                driver.execute_script("window.scrollTo(0, document.body.scrollHeight);")
+                random_delay(2)
+                driver.execute_script("window.scrollTo(0, 0);")
+                random_delay(1)
+                
+                # Find partner elements on current page
+                current_page_elements = driver.find_elements(By.XPATH, "//a[@variant='partner']")
+                logger.info(f"Found {len(current_page_elements)} partners on page {current_page}")
+                
+                # Extract partners from current page
+                page_partners = []
+                for element in current_page_elements:
                     try:
-                        load_more_btn = driver.find_element(By.XPATH, selector)
-                        if load_more_btn.is_displayed() and load_more_btn.is_enabled():
-                            driver.execute_script("arguments[0].click();", load_more_btn)
-                            logger.info("Clicked load more button")
-                            random_delay(3)
-                            load_more_clicked = True
-                            break
-                    except:
-                        continue
+                        partner_data = extract_zendesk_partner_info(element, driver, logger)
+                        if partner_data and partner_data.get('name'):
+                            page_partners.append(partner_data)
+                    except Exception as e:
+                        logger.error(f"Error extracting partner on page {current_page}: {e}")
                 
-                if not load_more_clicked:
+                all_partners.extend(page_partners)
+                logger.info(f"Extracted {len(page_partners)} partners from page {current_page}. Total so far: {len(all_partners)}")
+                
+                # Look for next page button using the exact pagination structure
+                next_page_clicked = False
+                try:
+                    # Based on the HTML structure you provided
+                    next_page_selectors = [
+                        f"//ul[@class='pagination-wrapper']//div[@class='pagination-numbers']//li[not(@class='selected')]//a[text()='{current_page + 1}']",
+                        f"//div[@class='pagination-numbers']//li//a[text()='{current_page + 1}']",
+                        f"//ul[contains(@class, 'pagination')]//li//a[text()='{current_page + 1}']",
+                        "//li[@class='pagination-arrow']//a",  # Try the arrow button as fallback
+                        f"//li[not(contains(@class, 'selected'))]//a[text()='{current_page + 1}']"
+                    ]
+                    
+                    for selector in next_page_selectors:
+                        try:
+                            next_btn = driver.find_element(By.XPATH, selector)
+                            if next_btn.is_displayed():
+                                # Scroll to the pagination element first
+                                driver.execute_script("arguments[0].scrollIntoView();", next_btn)
+                                random_delay(1)
+                                
+                                # Use JavaScript click for JavaScript-based pagination
+                                driver.execute_script("arguments[0].click();", next_btn)
+                                logger.info(f"Clicked page {current_page + 1} button using selector: {selector}")
+                                random_delay(5)  # Give more time for JS to load new content
+                                next_page_clicked = True
+                                break
+                        except Exception as e:
+                            logger.debug(f"Failed to click {selector}: {e}")
+                            continue
+                            
+                except Exception as e:
+                    logger.info(f"Error looking for next page: {e}")
+                
+                if not next_page_clicked:
+                    logger.info(f"No more pages found after page {current_page}")
                     break
-                    
-                load_more_attempts += 1
                 
-                # Re-find partner elements after loading more
-                for selector in partner_selectors:
-                    try:
-                        new_elements = driver.find_elements(By.XPATH, selector)
-                        if new_elements and len(new_elements) > len(partner_elements):
-                            partner_elements = new_elements
-                            logger.info(f"Found {len(new_elements)} partner elements after loading more")
-                            break
-                    except Exception:
-                        continue
-                        
+                current_page += 1
+                
         except Exception as e:
-            logger.info(f"No load more functionality or error: {e}")
+            logger.error(f"Pagination handling error: {e}")
         
-        logger.info(f"Processing {len(partner_elements)} partner elements")
-        
-        for i, element in enumerate(tqdm(partner_elements, desc="Extracting partners")):
-            try:
-                partner_data = extract_zendesk_partner_info(element, driver, logger)
-                if partner_data and partner_data.get('name'):
-                    partners.append(partner_data)
-                    logger.debug(f"Extracted partner: {partner_data.get('name')}")
-                
-                if i % 10 == 0:  # Add delay every 10 partners
-                    random_delay(0.5)
-                    
-            except Exception as e:
-                logger.error(f"Error processing partner element {i}: {e}")
-                continue
+        partners = all_partners
+        logger.info(f"Total partners collected from all pages: {len(partners)}")
     
     except Exception as e:
         logger.error(f"Error during scraping: {e}")
@@ -146,7 +160,7 @@ def scrape_zendesk_partners():
     # Save to CSV
     if partners:
         df = pd.DataFrame(partners)
-        df = df.drop_duplicates(subset=['name'])  # Remove duplicates
+        df = df.drop_duplicates(subset=['source_url'])  # Remove duplicates based on unique URL
         output_file = DATA_DIR / WEBSITES["zendesk"]["output_file"]
         df.to_csv(output_file, index=False, encoding='utf-8')
         logger.info(f"Saved {len(df)} unique partners to {output_file}")
@@ -158,106 +172,109 @@ def scrape_zendesk_partners():
 def extract_zendesk_partner_info(element, driver, logger):
     """Extract partner information from Zendesk element"""
     try:
-        # Partner name selectors
-        name_selectors = [
-            ".//h1", ".//h2", ".//h3", ".//h4",
-            ".//*[contains(@class, 'name')]",
-            ".//*[contains(@class, 'title')]",
-            ".//*[contains(@class, 'company')]",
-            ".//*[contains(@class, 'partner-name')]",
-            ".//a[contains(@class, 'partner')]//text()[normalize-space()]",
-            ".//strong", ".//b"
-        ]
+        # Get the full text from the element (like Atlassian approach)
+        element_text = safe_get_text(element)
+        href = safe_get_attribute(element, "href")
+        
+        if not element_text or len(element_text) < 10:
+            return None
+            
+        lines = [line.strip() for line in element_text.split('\n') if line.strip()]
         
         name = ""
-        for selector in name_selectors:
-            try:
-                name_element = element.find_element(By.XPATH, selector)
-                name = safe_get_text(name_element)
-                if name and len(name) > 2:
-                    break
-            except:
-                continue
-        
-        # Description selectors
-        description_selectors = [
-            ".//*[contains(@class, 'description')]",
-            ".//*[contains(@class, 'summary')]",
-            ".//*[contains(@class, 'excerpt')]",
-            ".//p[not(contains(@class, 'meta'))]",
-            ".//*[contains(@class, 'content')]",
-            ".//*[contains(@class, 'partner-description')]"
-        ]
-        
-        description = ""
-        for selector in description_selectors:
-            try:
-                desc_element = element.find_element(By.XPATH, selector)
-                desc_text = safe_get_text(desc_element)
-                if desc_text and len(desc_text) > 20:
-                    description = desc_text
-                    break
-            except:
-                continue
-        
-        # Website/link
-        website = ""
-        try:
-            link_selectors = [
-                ".//a[contains(@href, 'http')]",
-                ".//a[contains(@class, 'website')]",
-                ".//a[contains(@class, 'partner-link')]"
-            ]
-            
-            for selector in link_selectors:
-                try:
-                    link_element = element.find_element(By.XPATH, selector)
-                    href = safe_get_attribute(link_element, "href")
-                    if href and not href.startswith('#') and 'zendesk.com' not in href:
-                        website = href
-                        break
-                except:
-                    continue
-        except:
-            pass
-        
-        # Location/region
-        location_selectors = [
-            ".//*[contains(@class, 'location')]",
-            ".//*[contains(@class, 'region')]",
-            ".//*[contains(@class, 'country')]",
-            ".//*[contains(@class, 'geography')]",
-            ".//*[contains(text(), 'Location')]/../following-sibling::*",
-            ".//*[contains(text(), 'Region')]/../following-sibling::*"
-        ]
-        
         location = ""
-        for selector in location_selectors:
-            try:
-                loc_element = element.find_element(By.XPATH, selector)
-                location = safe_get_text(loc_element)
-                if location and len(location) > 2:
-                    break
-            except:
-                continue
+        description = ""
         
-        # Services offered
-        services_selectors = [
-            ".//*[contains(@class, 'services')]",
-            ".//*[contains(@class, 'specialties')]",
-            ".//*[contains(@class, 'expertise')]",
-            ".//*[contains(@class, 'tags')]"
-        ]
+        # Parse using regex for more reliable extraction
+        # Pattern: "Company Name City, Country Description..."
+        import re
         
-        services = ""
-        for selector in services_selectors:
-            try:
-                services_element = element.find_element(By.XPATH, selector)
-                services = safe_get_text(services_element)
-                if services:
-                    break
-            except:
-                continue
+        if len(lines) == 1:
+            full_text = lines[0]
+            
+            # Use regex to find the pattern: Company Name + Location + Description
+            # Pattern matches: "Company Name City, Country" followed by description
+            # More flexible pattern to capture company names with multiple words
+            pattern = r'^(.+?)\s+([A-Za-z\s]+,\s*(?:United States|Canada|Mexico|Denmark|Belgium|Australia|Chile|United Kingdom))\s+(.+)$'
+            match = re.match(pattern, full_text)
+            
+            if match:
+                potential_name = match.group(1).strip()
+                location = match.group(2).strip()
+                description = match.group(3).strip()[:500]
+                
+                # Ensure company name has at least 2 characters and isn't just a single word if description starts with same word
+                words_in_name = potential_name.split()
+                description_words = description.split()
+                
+                # If the description starts with a word that could be part of the company name, include it
+                if (len(words_in_name) == 1 and len(description_words) > 0 and 
+                    description_words[0].lower() not in ['is', 'are', 'was', 'were', 'the', 'a', 'an', 'as', 'at']):
+                    name = potential_name + ' ' + description_words[0]
+                    description = ' '.join(description_words[1:])[:500]
+                else:
+                    name = potential_name
+            else:
+                # Fallback: Look for country names and split there
+                countries = ['United States', 'Canada', 'Mexico', 'Denmark', 'Belgium', 'Australia', 'Chile', 'United Kingdom']
+                
+                for country in countries:
+                    if country in full_text:
+                        # Find the position of the country
+                        country_pos = full_text.find(country)
+                        country_end = country_pos + len(country)
+                        
+                        # Everything before country (minus some words) is likely the company name
+                        before_country = full_text[:country_pos].strip()
+                        
+                        # Try to find company name (usually 1-3 words at the beginning)
+                        words_before = before_country.split()
+                        if len(words_before) >= 2:
+                            # Take first 1-2 words as company name
+                            if len(words_before) <= 3:
+                                name = ' '.join(words_before[:-1])  # All but last word
+                                location = words_before[-1] + ', ' + country
+                            else:
+                                name = ' '.join(words_before[:2])  # First 2 words
+                                location = ' '.join(words_before[2:]) + ', ' + country
+                        else:
+                            name = words_before[0] if words_before else "Unknown"
+                            location = country
+                        
+                        # Description is everything after the country
+                        description = full_text[country_end:].strip()[:500]
+                        break
+                
+                # Final fallback if no country found
+                if not name:
+                    words = full_text.split()
+                    if len(words) >= 2:
+                        name = ' '.join(words[:2])  # First 2 words as name
+                        description = ' '.join(words[2:])[:500]
+                    else:
+                        name = words[0] if words else "Unknown"
+                        description = full_text[:500]
+        else:
+            # Multi-line fallback (though not expected for Zendesk)
+            if len(lines) >= 1:
+                name = lines[0].strip()
+            if len(lines) >= 2:
+                location = lines[1].strip()
+            if len(lines) >= 3:
+                description = ' '.join(lines[2:])[:500]
+        
+        # Clean up name - remove common prefixes/suffixes that might be artifacts
+        if name:
+            # Remove rating stars and other artifacts
+            name = name.replace('★', '').replace('☆', '').strip()
+            
+            # If name is too short or looks like it's not a company name, skip
+            if len(name) < 2 or name.lower() in ['partners', 'marketplace', 'zendesk']:
+                return None
+        
+        # Website URL - use the href from the partner card link
+        website = href if href and 'zendesk.com' not in href else ""
+        source_url = href or ""
         
         # Only return if we have at least a name
         if name:
@@ -266,7 +283,7 @@ def extract_zendesk_partner_info(element, driver, logger):
                 'description': description,
                 'website': website,
                 'location': location,
-                'services': services,
+                'source_url': source_url,
                 'source': 'Zendesk'
             }
         

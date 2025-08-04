@@ -1,9 +1,11 @@
+#!/usr/bin/env python3
 """
-ServiceNow Partners Scraper
-Extracts implementation services partners from ServiceNow partner finder
+ServiceNow Partners Scraper - New Approach
+Extracts partners from ServiceNow using text-based parsing
 """
 import pandas as pd
 import time
+import re
 from selenium.webdriver.common.by import By
 from selenium.webdriver.support.ui import WebDriverWait
 from selenium.webdriver.support import expected_conditions as EC
@@ -12,347 +14,189 @@ from tqdm import tqdm
 from utils import setup_logging, setup_selenium_driver, random_delay, safe_get_text, safe_get_attribute
 from config import DATA_DIR, WEBSITES, SELENIUM_TIMEOUT
 
+def extract_servicenow_partners_from_text(page_text, logger):
+    """Extract partner information from ServiceNow page text"""
+    partners = []
+    
+    try:
+        # Split text into sections that might contain partner info
+        # Look for patterns like "ELITE\nCompany Name\nProduct Expertise..."
+        
+        # Find the section with partner results
+        if "out of 268 Partners" in page_text or "out of" in page_text:
+            # Find the section after the result count
+            result_pattern = r"(\d+)-(\d+) out of (\d+) Partners"
+            match = re.search(result_pattern, page_text)
+            if match:
+                total_partners = int(match.group(3))
+                logger.info(f"Found result count: {total_partners} total partners")
+        
+        # Extract individual partner entries
+        # Pattern: ELITE/GLOBAL ELITE followed by company name and details
+        partner_pattern = r'(ELITE|GLOBAL ELITE|PREMIER|SPECIALIST)\s+([^\n]+)\s+Product Expertise \(PLA\)[^\:]*\:\s*(\d+)\s+Certified Resources \(CIS\)[^\:]*\:\s*(\d+)'
+        
+        matches = re.findall(partner_pattern, page_text, re.MULTILINE | re.IGNORECASE)
+        
+        for match in matches:
+            tier = match[0].strip()
+            company_name = match[1].strip()
+            product_expertise = match[2].strip()
+            certified_resources = match[3].strip()
+            
+            # Extract more details from the context around this company
+            # Find the full section for this company
+            company_start = page_text.find(company_name)
+            if company_start > 0:
+                # Look for the next company or end of section
+                next_company_start = company_start + len(company_name)
+                
+                # Find the section that contains this company's details
+                company_section = ""
+                lines = page_text[company_start:company_start + 1000].split('\n')
+                
+                # Extract relevant lines for this company
+                for i, line in enumerate(lines):
+                    if line.strip():
+                        if i < 15:  # Take first 15 relevant lines
+                            company_section += line + " "
+                        else:
+                            break
+                
+                # Extract CSAT score if available
+                csat_pattern = r'CSAT Score:\s*([\d\.]+)'
+                csat_match = re.search(csat_pattern, company_section)
+                csat_score = csat_match.group(1) if csat_match else ""
+                
+                # Extract programs/services
+                programs_pattern = r'Designated partner programs:\s*([^\n]+)'
+                programs_match = re.search(programs_pattern, company_section)
+                programs = programs_match.group(1) if programs_match else ""
+                
+                # Create partner record
+                partner = {
+                    'name': company_name,
+                    'tier': tier,
+                    'product_expertise': product_expertise,
+                    'certified_resources': certified_resources,
+                    'csat_score': csat_score,
+                    'programs': programs,
+                    'description': f"{tier} partner with {certified_resources} certified resources and {product_expertise} product expertise",
+                    'website': "",  # Not easily extractable from text
+                    'location': "",  # Not easily extractable from text
+                    'source': 'ServiceNow',
+                    'source_url': WEBSITES["servicenow"]["url"]
+                }
+                
+                partners.append(partner)
+                logger.debug(f"Extracted partner: {company_name}")
+        
+        logger.info(f"Extracted {len(partners)} partners from text content")
+        
+    except Exception as e:
+        logger.error(f"Error extracting partners from text: {e}")
+    
+    return partners
+
 def scrape_servicenow_partners():
-    """Scrape ServiceNow partner finder"""
+    """Scrape ServiceNow partner finder using text-based approach"""
     logger = setup_logging("servicenow_scraper")
     logger.info("Starting ServiceNow partners scraping")
     
     driver = setup_selenium_driver(headless=False)
-    partners = []
+    all_partners = []
     
     try:
-        # Navigate to the page
+        # Navigate to the page with filters already applied
         url = WEBSITES["servicenow"]["url"]
         logger.info(f"Navigating to {url}")
         driver.get(url)
         
         # Wait for page to load
-        wait = WebDriverWait(driver, SELENIUM_TIMEOUT)
-        random_delay(5)  # ServiceNow pages can be slow to load
+        random_delay(10)
         
-        # Handle cookie consent if present
+        # Handle cookie consent
         try:
-            cookie_selectors = [
-                "//button[contains(text(), 'Accept')]",
-                "//button[contains(text(), 'OK')]",
-                "//button[contains(@id, 'consent')]",
-                "//button[contains(@class, 'consent')]"
-            ]
-            
-            for selector in cookie_selectors:
-                try:
-                    cookie_button = driver.find_element(By.XPATH, selector)
-                    driver.execute_script("arguments[0].click();", cookie_button)
-                    logger.info("Accepted cookies")
-                    random_delay(2)
-                    break
-                except:
-                    continue
+            cookie_button = driver.find_element(By.XPATH, "//button[contains(text(), 'Accept')]")
+            driver.execute_script("arguments[0].click();", cookie_button)
+            logger.info("Accepted cookies")
+            random_delay(5)
         except:
-            pass
+            logger.info("No cookie consent found")
         
-        # Wait for partner results to load
-        random_delay(3)
-        
-        # Look for partner cards/results
-        partner_selectors = [
-            "//div[contains(@class, 'partner-card')]",
-            "//div[contains(@class, 'partner-tile')]",
-            "//div[contains(@class, 'partner-result')]",
-            "//div[contains(@class, 'search-result')]",
-            "//article[contains(@class, 'partner')]",
-            "//div[contains(@data-testid, 'partner')]",
-            "//div[contains(@class, 'card')]//div[contains(@class, 'partner')]",
-            "//li[contains(@class, 'partner')]",
-            "//div[contains(@class, 'listing-item')]"
-        ]
-        
-        partner_elements = []
-        for selector in partner_selectors:
-            try:
-                elements = driver.find_elements(By.XPATH, selector)
-                if elements and len(elements) > 10:  # ServiceNow should have many partners
-                    partner_elements = elements
-                    logger.info(f"Found {len(elements)} partner elements using selector: {selector}")
-                    break
-            except Exception:
-                continue
-        
-        # Try more generic selectors if specific ones don't work
-        if not partner_elements:
-            generic_selectors = [
-                "//div[contains(@class, 'row')]//div[contains(@class, 'col')]",
-                "//section//div[contains(@class, 'card')]",
-                "//div[contains(@class, 'results')]//div[contains(@class, 'item')]"
-            ]
-            
-            for selector in generic_selectors:
-                try:
-                    elements = driver.find_elements(By.XPATH, selector)
-                    if elements and len(elements) > 5:
-                        # Filter elements that likely contain partner info
-                        filtered_elements = []
-                        for elem in elements:
-                            try:
-                                text_content = elem.text.strip()
-                                if len(text_content) > 50:  # Has substantial content
-                                    filtered_elements.append(elem)
-                            except:
-                                continue
-                        
-                        if filtered_elements:
-                            partner_elements = filtered_elements
-                            logger.info(f"Found {len(filtered_elements)} filtered elements using selector: {selector}")
-                            break
-                except Exception:
-                    continue
-        
-        # Handle pagination or "load more" functionality
+        # Apply filters manually if needed
         try:
-            page_attempts = 0
-            max_pages = 10  # Limit to avoid infinite loops
-            
-            while page_attempts < max_pages:
-                # Try to load more results
-                load_more_selectors = [
-                    "//button[contains(text(), 'Load more')]",
-                    "//button[contains(text(), 'Show more')]",
-                    "//button[contains(text(), 'View more')]",
-                    "//a[contains(text(), 'Next')]",
-                    "//button[contains(@class, 'load-more')]",
-                    "//button[contains(@aria-label, 'more')]"
-                ]
-                
-                load_more_clicked = False
-                for selector in load_more_selectors:
-                    try:
-                        load_more_btn = driver.find_element(By.XPATH, selector)
-                        if load_more_btn.is_displayed() and load_more_btn.is_enabled():
-                            driver.execute_script("arguments[0].click();", load_more_btn)
-                            logger.info(f"Clicked load more button (attempt {page_attempts + 1})")
-                            random_delay(4)
-                            load_more_clicked = True
-                            break
-                    except:
-                        continue
-                
-                if not load_more_clicked:
-                    # Try pagination
-                    try:
-                        next_page = driver.find_element(By.XPATH, "//a[contains(@aria-label, 'Next') or contains(@title, 'Next')]")
-                        if next_page.is_displayed() and next_page.is_enabled():
-                            driver.execute_script("arguments[0].click();", next_page)
-                            logger.info(f"Clicked next page (attempt {page_attempts + 1})")
-                            random_delay(4)
-                            load_more_clicked = True
-                    except:
-                        pass
-                
-                if not load_more_clicked:
-                    break
-                    
-                page_attempts += 1
-                
-                # Re-find partner elements after loading more
-                for selector in partner_selectors:
-                    try:
-                        new_elements = driver.find_elements(By.XPATH, selector)
-                        if new_elements and len(new_elements) > len(partner_elements):
-                            partner_elements = new_elements
-                            logger.info(f"Found {len(new_elements)} partner elements after loading more")
-                            break
-                    except Exception:
-                        continue
-                        
+            # Ensure Consulting & Implementation is selected
+            impl_filter = driver.find_element(By.XPATH, "//*[contains(text(), 'Consulting & Implementation')]/ancestor::label//input")
+            if not impl_filter.is_selected():
+                driver.execute_script("arguments[0].click();", impl_filter)
+                logger.info("Applied Consulting & Implementation filter")
+                random_delay(3)
         except Exception as e:
-            logger.info(f"Pagination handling error: {e}")
+            logger.info(f"Filter already applied or not found: {e}")
         
-        logger.info(f"Processing {len(partner_elements)} partner elements")
+        # Handle pagination using URL modification (ServiceNow supports &page=X)
+        current_page = 1
+        max_pages = 3   # Test with 3 pages first to verify different content
+        base_url = url.split('&page=')[0]  # Remove any existing page parameter
         
-        for i, element in enumerate(tqdm(partner_elements, desc="Extracting partners")):
-            try:
-                partner_data = extract_servicenow_partner_info(element, driver, logger)
-                if partner_data and partner_data.get('name'):
-                    partners.append(partner_data)
-                    logger.debug(f"Extracted partner: {partner_data.get('name')}")
-                
-                if i % 15 == 0:  # Add delay every 15 partners
-                    random_delay(0.5)
-                    
-            except Exception as e:
-                logger.error(f"Error processing partner element {i}: {e}")
-                continue
+        while current_page <= max_pages:
+            logger.info(f"Processing page {current_page}")
+            
+            # Navigate to specific page using URL parameter
+            if current_page > 1:
+                page_url = f"{base_url}&page={current_page}"
+                logger.info(f"Navigating to page {current_page}: {page_url}")
+                driver.get(page_url)
+                random_delay(15)  # Longer wait for content to fully load
+            
+            # Scroll to ensure content is loaded
+            driver.execute_script("window.scrollTo(0, document.body.scrollHeight);")
+            random_delay(2)
+            driver.execute_script("window.scrollTo(0, 0);")
+            random_delay(1)
+            
+            # Get page content and extract partners
+            page_text = driver.find_element(By.TAG_NAME, "body").text
+            page_partners = extract_servicenow_partners_from_text(page_text, logger)
+            
+            # Log the first few partner names for debugging
+            if page_partners:
+                logger.info(f"Page {current_page} first 3 partners: {[p['name'] for p in page_partners[:3]]}")
+            
+            all_partners.extend(page_partners)
+            logger.info(f"Extracted {len(page_partners)} partners from page {current_page}. Total so far: {len(all_partners)}")
+            
+            # Check if we got partners from this page
+            if len(page_partners) == 0:
+                logger.info(f"No partners found on page {current_page}, stopping pagination")
+                break
+            
+            current_page += 1
+        
+        # Remove duplicates based on company name
+        if all_partners:
+            df = pd.DataFrame(all_partners)
+            df = df.drop_duplicates(subset=['name'])
+            
+            # Save to CSV
+            output_file = DATA_DIR / WEBSITES["servicenow"]["output_file"]
+            df.to_csv(output_file, index=False, encoding='utf-8')
+            logger.info(f"Saved {len(df)} unique partners to {output_file}")
+            
+            partners = df.to_dict('records')
+        else:
+            logger.warning("No partners found")
+            partners = []
     
     except Exception as e:
         logger.error(f"Error during scraping: {e}")
+        partners = []
     
     finally:
         driver.quit()
     
-    # Save to CSV
-    if partners:
-        df = pd.DataFrame(partners)
-        df = df.drop_duplicates(subset=['name'])  # Remove duplicates
-        output_file = DATA_DIR / WEBSITES["servicenow"]["output_file"]
-        df.to_csv(output_file, index=False, encoding='utf-8')
-        logger.info(f"Saved {len(df)} unique partners to {output_file}")
-    else:
-        logger.warning("No partners found to save")
-    
+    logger.info(f"Total partners collected: {len(all_partners)}")
     return partners
-
-def extract_servicenow_partner_info(element, driver, logger):
-    """Extract partner information from ServiceNow element"""
-    try:
-        # Partner name selectors
-        name_selectors = [
-            ".//h1", ".//h2", ".//h3", ".//h4", ".//h5",
-            ".//*[contains(@class, 'name')]",
-            ".//*[contains(@class, 'title')]",
-            ".//*[contains(@class, 'company')]",
-            ".//*[contains(@class, 'partner-name')]",
-            ".//*[contains(@class, 'org-name')]",
-            ".//a[contains(@class, 'partner')]",
-            ".//strong[not(ancestor::p)]", 
-            ".//b[not(ancestor::p)]"
-        ]
-        
-        name = ""
-        for selector in name_selectors:
-            try:
-                name_element = element.find_element(By.XPATH, selector)
-                potential_name = safe_get_text(name_element)
-                if potential_name and len(potential_name) > 2 and len(potential_name) < 100:
-                    name = potential_name
-                    break
-            except:
-                continue
-        
-        # Description selectors
-        description_selectors = [
-            ".//*[contains(@class, 'description')]",
-            ".//*[contains(@class, 'summary')]",
-            ".//*[contains(@class, 'overview')]",
-            ".//*[contains(@class, 'excerpt')]",
-            ".//p[contains(@class, 'description')]",
-            ".//div[contains(@class, 'content')]//p",
-            ".//*[contains(@class, 'partner-description')]"
-        ]
-        
-        description = ""
-        for selector in description_selectors:
-            try:
-                desc_element = element.find_element(By.XPATH, selector)
-                desc_text = safe_get_text(desc_element)
-                if desc_text and len(desc_text) > 30:
-                    description = desc_text[:500]  # Limit description length
-                    break
-            except:
-                continue
-        
-        # Website/link
-        website = ""
-        try:
-            link_selectors = [
-                ".//a[contains(@href, 'http') and not(contains(@href, 'servicenow.com'))]",
-                ".//a[contains(@class, 'website')]",
-                ".//a[contains(@class, 'partner-url')]",
-                ".//a[contains(@class, 'external')]"
-            ]
-            
-            for selector in link_selectors:
-                try:
-                    link_element = element.find_element(By.XPATH, selector)
-                    href = safe_get_attribute(link_element, "href")
-                    if href and not href.startswith('#') and 'servicenow.com' not in href:
-                        website = href
-                        break
-                except:
-                    continue
-        except:
-            pass
-        
-        # Location/region
-        location_selectors = [
-            ".//*[contains(@class, 'location')]",
-            ".//*[contains(@class, 'region')]",
-            ".//*[contains(@class, 'country')]",
-            ".//*[contains(@class, 'geography')]",
-            ".//*[contains(@class, 'address')]",
-            ".//*[contains(text(), 'Location')]/../following-sibling::*",
-            ".//*[contains(text(), 'Region')]/../following-sibling::*",
-            ".//*[contains(text(), 'Country')]/../following-sibling::*"
-        ]
-        
-        location = ""
-        for selector in location_selectors:
-            try:
-                loc_element = element.find_element(By.XPATH, selector)
-                loc_text = safe_get_text(loc_element)
-                if loc_text and len(loc_text) > 2 and len(loc_text) < 100:
-                    location = loc_text
-                    break
-            except:
-                continue
-        
-        # Specialties/expertise
-        expertise_selectors = [
-            ".//*[contains(@class, 'specialties')]",
-            ".//*[contains(@class, 'expertise')]",
-            ".//*[contains(@class, 'capabilities')]",
-            ".//*[contains(@class, 'services')]",
-            ".//*[contains(@class, 'focus-areas')]",
-            ".//*[contains(@class, 'tags')]"
-        ]
-        
-        expertise = ""
-        for selector in expertise_selectors:
-            try:
-                exp_element = element.find_element(By.XPATH, selector)
-                exp_text = safe_get_text(exp_element)
-                if exp_text and len(exp_text) > 5:
-                    expertise = exp_text[:300]  # Limit expertise length
-                    break
-            except:
-                continue
-        
-        # Partner tier/level
-        tier_selectors = [
-            ".//*[contains(@class, 'tier')]",
-            ".//*[contains(@class, 'level')]",
-            ".//*[contains(@class, 'status')]",
-            ".//*[contains(text(), 'Tier')]",
-            ".//*[contains(text(), 'Level')]"
-        ]
-        
-        tier = ""
-        for selector in tier_selectors:
-            try:
-                tier_element = element.find_element(By.XPATH, selector)
-                tier_text = safe_get_text(tier_element)
-                if tier_text and len(tier_text) > 2 and len(tier_text) < 50:
-                    tier = tier_text
-                    break
-            except:
-                continue
-        
-        # Only return if we have at least a name
-        if name:
-            return {
-                'name': name,
-                'description': description,
-                'website': website,
-                'location': location,
-                'expertise': expertise,
-                'tier': tier,
-                'source': 'ServiceNow'
-            }
-        
-        return None
-        
-    except Exception as e:
-        logger.error(f"Error extracting ServiceNow partner info: {e}")
-        return None
 
 if __name__ == "__main__":
     partners = scrape_servicenow_partners()
